@@ -1,111 +1,145 @@
-local Path = require("plenary.path")
-local os = require("os")
----@diagnostic disable-next-line: unused-local
-local log = require("weather.log")
-
-local ensured_data_path = false
-local data_path = string.format("%s/weather", vim.fn.stdpath("data"))
-
-local function ensure_data_path()
-	if ensured_data_path then
-		return
-	end
-	local path = Path:new(data_path)
-	if not path:exists() then
-		path:mkdir()
-	end
-	ensured_data_path = true
-end
-
-local function fullpath()
-	return string.format("%s/%s.json", data_path, "state")
-end
-
-local function write_data(data)
-	Path:new(fullpath()):write(vim.json.encode({ context = data }), "w")
-end
-
---- Reads the context from the filesystem, initializing it as an empty table if necessary
-local function read_data()
-	ensure_data_path()
-	local path = Path:new(fullpath())
-	if not path:exists() then
-		local initial_data = {}
-		write_data(initial_data)
-		return initial_data
-	end
-	local out_data = path:read()
-	if out_data == "" then
-		local initial_data = {}
-		write_data(initial_data)
-		return initial_data
-	end
-	local data = vim.json.decode(out_data)
-	return data.context or {}
-end
-
----@alias Epoch number
-
----@class WeatherData
----@field has_error boolean
----@field config WeatherConfig
----@field update_source_data function
----@field data table<string, {last_query_time: Epoch}>
----@field fetch_context function
----@field update_last_query_time function
----@field get_last_query_time function
-
 local M = {}
+
 local Data = {}
 Data.__index = Data
 
---- Creates a new Data instance, ensuring default sources are initialized
----@param config WeatherConfig
+local function default_path()
+	return vim.fn.stdpath("data") .. "/weather/state.json"
+end
+
+local function empty_state()
+	return {
+		version = 2,
+		sources = {},
+		cache = {},
+	}
+end
+
+local function file_exists(path)
+	local stat = vim.uv.fs_stat(path)
+	return stat ~= nil
+end
+
+local function ensure_dir(path)
+	local dir = vim.fn.fnamemodify(path, ":h")
+	if dir and dir ~= "" then
+		pcall(vim.fn.mkdir, dir, "p")
+	end
+end
+
+--- Create a new persisted state store.
+---@param path string|nil Override state file path (used by tests).
 ---@return WeatherData
-function Data:new(config)
-	local data = read_data()
-	-- Ensure all default sources have an initial last_query_time
-	for _, source in ipairs(config.default.default_sources) do
-		if not data[source] then
-			data[source] = { last_query_time = os.time() }
+function M.new(path)
+	local self = setmetatable({
+		path = path or default_path(),
+		data = nil,
+	}, Data)
+	self.data = self:_load()
+	return self
+end
+
+function Data:_load()
+	if not file_exists(self.path) then
+		return empty_state()
+	end
+
+	local file = io.open(self.path, "r")
+	if not file then
+		return empty_state()
+	end
+	local content = file:read("*a")
+	file:close()
+	if not content or content == "" then
+		return empty_state()
+	end
+
+	local ok, decoded = pcall(vim.json.decode, content)
+	if not ok or type(decoded) ~= "table" then
+		return empty_state()
+	end
+
+	if type(decoded.sources) == "table" or type(decoded.cache) == "table" then
+		return {
+			version = 2,
+			sources = type(decoded.sources) == "table" and decoded.sources or {},
+			cache = type(decoded.cache) == "table" and decoded.cache or {},
+		}
+	end
+
+	-- Migrate v1 state: { context = { meteo = { last_query_time = ... }, usgs = ... } }
+	local migrated = empty_state()
+	if type(decoded.context) == "table" then
+		for _, source in ipairs({ "meteo", "usgs" }) do
+			local entry = decoded.context[source]
+			if type(entry) == "table" and type(entry.last_query_time) == "number" then
+				migrated.sources[source] = { last_query_time = entry.last_query_time }
+			end
 		end
 	end
-	return setmetatable({
-		data = data,
-		config = config,
-	}, self)
+	return migrated
 end
 
---- Fetches the context from the filesystem
----@return boolean has_error True if an error occurred
-function Data:fetch_context()
-	local ok, data = pcall(read_data)
-	if ok then
-		self.data = data
+--- Persist the state file. Writes atomically via a temp file when possible.
+---@return boolean ok
+function Data:save()
+	ensure_dir(self.path)
+	local encoded = vim.json.encode(self.data)
+	local tmp = self.path .. ".tmp"
+
+	local file = io.open(tmp, "w")
+	if not file then
+		return false
 	end
-	return not ok
-end
+	file:write(encoded)
+	file:close()
 
---- Updates the last query time for a specific source
----@param source string The source to update (e.g., "meteo", "usgs")
----@param new_time Epoch The new timestamp
-function Data:update_last_query_time(source, new_time)
-	if not self.data[source] then
-		self.data[source] = { last_query_time = new_time }
-	else
-		self.data[source].last_query_time = new_time
+	local ok, renamed = pcall(vim.uv.fs_rename, tmp, self.path)
+	if not ok or not renamed then
+		local direct = io.open(self.path, "w")
+		if not direct then
+			pcall(os.remove, tmp)
+			return false
+		end
+		direct:write(encoded)
+		direct:close()
+		pcall(os.remove, tmp)
 	end
-	write_data(self.data)
+	return true
 end
 
---- Retrieves the last query time for a specific source
----@param source string The source to query
----@return Epoch The last query time, or 0 if the source is new
+---@param source string
+---@return number|nil epoch
 function Data:get_last_query_time(source)
-	if self.data[source] then
-		return self.data[source].last_query_time
-	else
-		return 0 -- Indicates the source has never been queried
+	local entry = self.data.sources[source]
+	if type(entry) == "table" then
+		return tonumber(entry.last_query_time)
+	end
+	return nil
+end
+
+---@param source string
+---@param epoch number
+function Data:set_last_query_time(source, epoch, skip_save)
+	self.data.sources[source] = self.data.sources[source] or {}
+	self.data.sources[source].last_query_time = epoch
+	if not skip_save then
+		self:save()
+	end
+end
+
+---@param key string
+---@return any
+function Data:get_cache(key)
+	return self.data.cache[key]
+end
+
+---@param key string
+---@param value any nil removes the key
+function Data:set_cache(key, value, skip_save)
+	self.data.cache[key] = value
+	if not skip_save then
+		self:save()
 	end
 end
 

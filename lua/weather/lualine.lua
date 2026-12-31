@@ -1,53 +1,63 @@
 local weather = require("weather")
-local log = require("weather.log")
-local util = require("weather.util")
 
-local function default_c_formatter(data)
-	if data ~= nil then
-		return data.condition_icon .. "" .. data.temp
+local M = {}
+
+local next_id = 0
+
+local function default_formatter(data)
+	if not data then
+		return nil
 	end
+	return (data.condition_icon or "🌡️") .. " " .. (data.temp or "--")
 end
 
-local result = {}
--- A helper function for displaying items on lualine. A (verbose) example usage of this in your init.vim may be:
---
---local function format(data)
---  return data.condition_icon .. " " .. math.floor(data.temp.f) .. "°F"
---end
---
---require('lualine').setup {
---  sections = {
---    ...
---    lualine_x = { custom(format) },
---  }
---}
-
-result.custom = function(formatter, alt_icons)
-	local default_icons = {
+--- Create a lualine component fed by weather.nvim.
+---@param formatter fun(weather: table): string|nil
+---@param alt_icons table|nil Override `pending` and/or `error` icons.
+---@return fun(): string component
+function M.custom(formatter, alt_icons)
+	local icons = vim.tbl_extend("force", {
 		pending = "⏳",
 		error = "❌",
-	}
-	local icons = vim.tbl_extend("force", default_icons, alt_icons or {})
+	}, alt_icons or {})
+
+	next_id = next_id + 1
+	local subscription_id = "lualine:" .. tostring(next_id)
 	local text = icons.pending
-	weather:subscribe("lualine", function(update)
-		if update.failure then
-			text = alt_icons.error
-		else
-			if update.success then
-				text = formatter(update.success.data)
+	local subscribed = false
+
+	local function subscribe()
+		if subscribed then
+			return
+		end
+		subscribed = true
+		weather:ensure_started()
+		weather:subscribe(subscription_id, function(state)
+			if state.errors and (state.errors.meteo or state.errors.location) then
+				text = icons.error
+			elseif state.weather then
+				local ok, output = pcall(formatter, state.weather)
+				if ok and type(output) == "string" then
+					text = output
+				end
 			end
 			vim.schedule(function()
-				vim.api.nvim_command("redrawstatus")
+				pcall(vim.cmd, "redrawstatus")
 			end)
-		end
-	end)
+		end)
+	end
+
 	return function()
+		subscribe()
 		return text
 	end
 end
 
-result.default_c = function(pending)
-	return result.custom(default_c_formatter, pending)
+--- Default component: condition icon + current temperature.
+---@param alt_icons table|nil
+---@return fun(): string
+function M.default_c(alt_icons)
+	return M.custom(default_formatter, alt_icons)
 end
 
-return result
+return M

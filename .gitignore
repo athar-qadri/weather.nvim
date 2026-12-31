@@ -46,3 +46,6 @@ __pycache__
 .direnv/
 .testenv/
 venv/
+
+# Local lazy.nvim plugin spec / dev config
+/weather.lua

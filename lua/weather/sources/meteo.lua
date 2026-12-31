@@ -1,186 +1,211 @@
--- Import external libraries and modules:
-local curl = require("plenary.curl") -- Used for making HTTP requests.
-local desc = require("weather.assets.descriptions") -- Contains weather description mappings.
----@diagnostic disable-next-line: unused-local
-local log = require("weather.log") -- Logging module (currently unused).
+local http = require("weather.http")
+local wmo = require("weather.wmo")
 
--- Define a Lua "class" for meteo functionality.
----@class meteo
----@field get fun(args: table, callback: fun(data: table))
-local meteo = {}
+local M = {}
 
---------------------------------------------------------------------------------
--- M.get_raw:
--- This function makes a raw HTTP GET request to the weather API.
--- It returns either:
---   - "success": a table with parsed JSON from the API,
---   - "failure": a table with an error message.
---------------------------------------------------------------------------------
-meteo.get_raw = function(args, callback)
-	-- Using plenary.curl to perform the HTTP GET request.
-	curl.get({
-		-- Uncommented example URL for USGS events is kept for reference.
-		-- url = "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2025-03-09T23:53:52&endtime=2025-03-09T23:53:59",
-		url = "https://api.open-meteo.com/v1/forecast",
-		query = args, -- Pass query parameters from the args.
-		callback = function(response)
-			-- Check if there was an error (non-zero exit code or HTTP error status).
-			if response.exit ~= 0 or response.status > 400 or response.status < 200 then
-				callback({
-					failure = {
-						message = response.body, -- Return the error message from the response.
-					},
-				})
-				return
-			end
-			-- Use vim.schedule to ensure the JSON decoding runs on the main loop.
-			vim.schedule(function()
-				local response_table = vim.fn.json_decode(response.body)
-				callback({
-					success = response_table, -- Return the decoded JSON data.
-				})
-			end)
-		end,
-		-- on_error is called if curl fails to make the request.
-		on_error = function()
-			callback({
-				failure = {
-					message = "Oops, something went wrong", -- Generic error message.
-				},
-			})
-		end,
-	})
+M.URL = "https://api.open-meteo.com/v1/forecast"
+
+local function num(value)
+	local n = tonumber(value)
+	return n
 end
 
---------------------------------------------------------------------------------
--- get_icon:
--- This helper function determines the appropriate weather icon based on the
--- current weather code and whether it is day or night.
---------------------------------------------------------------------------------
-local function get_icon(data, config)
-	local id = data.current.weather_code -- Retrieve current weather code.
-	local val = config.meteo.weather_code_to_icons[id] -- Map weather code to an icon identifier.
-	local icons = config.weather_icons.night -- Default to night icons.
-	if data.current.is_day == 1 then -- Check if it's day.
-		icons = config.weather_icons.day -- Use day icons instead.
+local function format_temp(value, unit)
+	if not value then
+		return "--"
 	end
-	-- Return the specific icon if available, otherwise return the identifier.
-	return icons[val] or val
+	return string.format("%.1f%s", value, unit)
 end
 
---------------------------------------------------------------------------------
--- parse_weather_data:
--- Converts the raw data from the API into a Quake-specific formatted response.
--- It checks for errors, builds notifications, and formats the output string.
---------------------------------------------------------------------------------
----@param args Args table
-local function parse_weather_data(data, args)
-	local config = args.config
-	local weather_config = args.weather_config
-	local rev_geo_location = args.geo_location
-	local location = args.location
-
-	-- If the API returned an error, return a failure message.
-	if data.failure then
-		return {
-			failure = {
-				msg = "Oops, something went wrong",
-			},
-		}
+local function at(list, index)
+	if type(list) ~= "table" then
+		return nil
 	end
+	return list[index]
+end
 
-	-- Check for error details in the success response.
-	if data.success.error then
-		return {
-			failure = {
-				msg = data.success.reason or "Oops, something went wrong",
-			},
-		}
-	end
-
-	local notifications = {}
-	local a = data.success
-
-	-- Determine the correct weather icon using the helper function.
-	local weather_icon = get_icon(data.success, weather_config)
-
-	-- Calculate minimum width for the notification message.
-	local min_width = require("notify.config").setup().minimum_width()
-	local city = nil
-	if rev_geo_location then
-		city = rev_geo_location.suburb -- Use reverse geolocation to set city name.
-	end
-
-	-- Format the main weather data:
-	local temp = a.current.temperature_2m
-	local unit = string.upper(config.settings.temperature_unit:sub(1, 1))
-	-- Choose description based on day/night.
-	local weather_desc = desc[a.current.weather_code][(a.current.is_day == 1) and "day" or "night"].description
-	-- Left part of the message includes temperature, unit, icon, and description.
-	local left = string.format("%.1f°%s %s %s", temp, unit, weather_icon, weather_desc)
-	-- Right part of the message includes high and low temperatures.
-	local right = string.format("H:%.1f° L:%.1f°", a.daily.temperature_2m_max[1], a.daily.temperature_2m_min[1])
-	local total_content_len = #left + #right
-	local message
-	-- Adjust spacing if the total message is shorter than the minimum width.
-	if total_content_len + 1 <= min_width then
-		local spaces_to_add = min_width - total_content_len
-		message = left .. string.rep("  ", spaces_to_add) .. right
-	else
-		message = left .. " " .. right
-	end
-
-	local level = "warn" -- Notification level (e.g., warn, info, etc.).
-	local options = { title = city or location.city } -- Title for the notification popup.
-
-	-- Insert the formatted notification into the notifications table.
-	table.insert(notifications, {
-		message = message,
-		level = level,
-		options = options,
-	})
-	-- Return the final formatted data including both notification and data details.
+--- Build the Open-Meteo query parameters.
+---@param location table
+---@param config table
+---@return table
+function M.build_params(location, config)
 	return {
-		success = {
-			alert = notifications,
-			data = { condition_icon = weather_icon, temp = temp .. "°" .. unit },
-		},
+		latitude = location.lat,
+		longitude = location.lon,
+		current = "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m",
+		hourly = "temperature_2m,weather_code,precipitation_probability,is_day",
+		daily = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset",
+		timezone = "auto",
+		forecast_days = config.forecast_days or 5,
+		temperature_unit = config.units.temperature,
+		wind_speed_unit = config.units.wind_speed,
+		precipitation_unit = config.units.precipitation,
 	}
 end
 
----@class Args
----@field last_query_time number  -- Last query time in seconds
----@field callback fun(data: table)  -- Callback to be invoked with the result
----@field location any
----@field config WeatherConfig
----@field weather_config WeatherWeatherConfig
----@field geo_location any
---------------------------------------------------------------------------------
--- M.get:
--- This is the main function to fetch weather data.
--- It validates the input parameters, prepares the API query, and handles the
--- asynchronous response by invoking the callback with parsed data.
---------------------------------------------------------------------------------
----@param args Args table
-meteo.get = function(args)
-	-- Ensure the essential arguments are of the correct type.
-	assert(type(args.last_query_time) == "number", "last_query_time must be a number")
-	assert(type(args.callback) == "function", "callback must be a function")
+--- Parse an Open-Meteo forecast response into the plugin's weather model.
+---@param payload table|nil
+---@param opts { icons?: table, units?: table, location?: table }|nil
+---@return table|nil weather
+---@return string|nil err
+function M.parse(payload, opts)
+	opts = opts or {}
+	if type(payload) ~= "table" then
+		return nil, "Invalid weather response"
+	end
+	if payload.error then
+		return nil, payload.reason or "Weather API error"
+	end
+	local current = payload.current
+	if type(current) ~= "table" then
+		return nil, "Weather response missing current conditions"
+	end
 
-	-- Prepare query parameters for the weather API.
-	local params = {
-		longitude = args.location.lon,
-		latitude = args.location.lat,
-		-- Request current weather details.
-		current = "temperature_2m,apparent_temperature,is_day,precipitation,rain,weather_code",
-		-- Request daily forecast details.
-		daily = "temperature_2m_max,temperature_2m_min",
-		temperature_unit = args.config.settings.temperature_unit,
+	local icons = opts.icons or wmo.icons
+	local current_units = type(payload.current_units) == "table" and payload.current_units or {}
+	local temp_unit = current_units.temperature_2m or "°C"
+	local wind_unit = current_units.wind_speed_10m or "km/h"
+	local precip_unit = current_units.precipitation or "mm"
+
+	local code = num(current.weather_code)
+	local is_day = current.is_day
+	local meta = wmo.get(code)
+	local icon, condition = wmo.icon(code, is_day, icons)
+
+	local temp = num(current.temperature_2m)
+	local apparent = num(current.apparent_temperature)
+	local humidity = num(current.relative_humidity_2m)
+	local precipitation = num(current.precipitation)
+	local wind_speed = num(current.wind_speed_10m)
+
+	local daily = type(payload.daily) == "table" and payload.daily or {}
+	local high = num(at(daily.temperature_2m_max, 1))
+	local low = num(at(daily.temperature_2m_min, 1))
+	local precip_probability = num(at(daily.precipitation_probability_max, 1))
+	local sunrise = at(daily.sunrise, 1)
+	local sunset = at(daily.sunset, 1)
+
+	-- Forecast rows. Daily icons always use the day icon set.
+	local daily_rows = {}
+	local daily_times = type(daily.time) == "table" and daily.time or {}
+	local daily_codes = type(daily.weather_code) == "table" and daily.weather_code or {}
+	for index = 1, #daily_times do
+		local day_code = num(at(daily_codes, index))
+		local day_meta = wmo.get(day_code)
+		local day_icon = wmo.icon(day_code, 1, icons)
+		daily_rows[#daily_rows + 1] = {
+			date = daily_times[index],
+			weather_code = day_code,
+			description = day_meta.label,
+			condition = day_meta.condition,
+			severity = day_meta.severity,
+			icon = day_icon,
+			high = num(at(daily.temperature_2m_max, index)),
+			low = num(at(daily.temperature_2m_min, index)),
+			precip_probability = num(at(daily.precipitation_probability_max, index)),
+			sunrise = at(daily.sunrise, index),
+			sunset = at(daily.sunset, index),
+		}
+	end
+
+	-- Next 12 hourly entries starting at the current hour.
+	local hourly = type(payload.hourly) == "table" and payload.hourly or {}
+	local hourly_times = type(hourly.time) == "table" and hourly.time or {}
+	local hourly_rows = {}
+	if #hourly_times > 0 then
+		local current_time = type(current.time) == "string" and current.time or nil
+		local current_hour = current_time and current_time:sub(1, 13) or nil
+		local start_index = 1
+		if current_hour then
+			for index, time_value in ipairs(hourly_times) do
+				if type(time_value) == "string" and time_value:sub(1, 13) >= current_hour then
+					start_index = index
+					break
+				end
+			end
+		end
+		local last_index = math.min(#hourly_times, start_index + 11)
+		for index = start_index, last_index do
+			local hour_code = num(at(hourly.weather_code, index))
+			local hour_meta = wmo.get(hour_code)
+			local hour_is_day = at(hourly.is_day, index)
+			if hour_is_day == nil then
+				hour_is_day = is_day
+			end
+			local hour_icon = wmo.icon(hour_code, hour_is_day, icons)
+			hourly_rows[#hourly_rows + 1] = {
+				time = hourly_times[index],
+				temperature = num(at(hourly.temperature_2m, index)),
+				weather_code = hour_code,
+				description = hour_meta.label,
+				icon = hour_icon,
+				precip_probability = num(at(hourly.precipitation_probability, index)),
+			}
+		end
+	end
+
+	local location = opts.location or {}
+	local city = location.city or location.name
+
+	local weather = {
+		city = city,
+		country = location.country,
+		latitude = location.lat,
+		longitude = location.lon,
+		temperature = temp,
+		temp = format_temp(temp, temp_unit),
+		unit = temp_unit,
+		apparent_temperature = apparent,
+		apparent_temp = format_temp(apparent, temp_unit),
+		humidity = humidity,
+		precipitation = precipitation,
+		precipitation_unit = precip_unit,
+		wind_speed = wind_speed,
+		wind_unit = wind_unit,
+		weather_code = code,
+		is_day = is_day == 1 or is_day == true,
+		description = meta.label,
+		condition = condition,
+		severity = meta.severity,
+		condition_icon = icon,
+		high = high,
+		low = low,
+		precip_probability = precip_probability,
+		sunrise = sunrise,
+		sunset = sunset,
+		timezone = payload.timezone,
+		current_time = current.time,
+		hourly = hourly_rows,
+		daily = daily_rows,
 	}
-	-- Call get_raw with the prepared params, then process the result.
-	meteo.get_raw(params, function(r)
-		args.callback(parse_weather_data(r, args))
+
+	return weather, nil
+end
+
+--- Fetch and parse weather for a location.
+---@param args { location: table, config: table, callback: fun(result: table) }
+function M.fetch(args)
+	local params = M.build_params(args.location, args.config)
+	http.get_json(M.URL, params, { timeout = args.config.timeout }, function(err, payload)
+		if err then
+			args.callback({ ok = false, error = err })
+			return
+		end
+		local ok, weather, parse_err = pcall(M.parse, payload, {
+			icons = args.config.icons,
+			units = args.config.units,
+			location = args.location,
+		})
+		if not ok then
+			args.callback({ ok = false, error = "Failed to parse weather data: " .. tostring(weather) })
+			return
+		end
+		if not weather then
+			args.callback({ ok = false, error = parse_err or "Failed to parse weather data" })
+			return
+		end
+		args.callback({ ok = true, data = weather })
 	end)
 end
 
-return meteo
+return M
